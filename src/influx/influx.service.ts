@@ -31,27 +31,70 @@ export class InfluxService implements OnModuleInit {
     const influxDB = new InfluxDB({ url, token });
     this.queryApi = influxDB.getQueryApi(this.organization);
   }
+
+  // Metodo auxiliar para convertir el rango (ej: "2d", "1w") a horas totales
+  // Esto nos sirve para calcular la ventana de agrupación 'every'
+  private parseDurationToHours(duration: string): number {
+    const match = duration.match(/^(\d+)([a-zA-Z]+)$/);
+    if (!match) return 1; // Default a 1 hora si no hace match
+
+    const value = parseInt(match[1], 10);
+    const unit = match[2].toLowerCase();
+
+    switch (unit) {
+      case 'h':
+        return value;
+      case 'd':
+        return value * 24;
+      case 'w':
+        return value * 24 * 7;
+      case 'mo':
+        return value * 24 * 30; // Aproximado
+      case 'y':
+        return value * 24 * 365;
+      case 'm':
+        return value / 60; // Minutos a horas
+      default:
+        return value;
+    }
+  }
+
   // Metodo para consultar trafico
   async getTrafficHistory(
-    hours: number = 1,
-    device?: string,
-    every?: string,
+    range: string = '1h',
+    interfaceId?: string,
   ): Promise<any[]> {
+
+    // convertimos el rango a horas
+    const totalHours = this.parseDurationToHours(range);
+
+    // Lógica para determinar el 'every' (windowPeriod) automáticamente
+    let every = '1m'; // Por defecto minutos (para consultas de horas)
+
+    if (totalHours >= 720) {
+      // Si es un mes (30 dias * 24h = 720h) o más -> Semanas
+      every = '1w';
+    } else if (totalHours >= 168) {
+      // Si es una semana (7 dias * 24h = 168h) o más -> Dias
+      every = '1d';
+    } else if (totalHours >= 24) {
+      // Si es un dia (24h) o más -> Horas
+      every = '1h';
+    }
+    // Si es menos de 24h, se queda en '1m' (minutos)
     // construimos la consulta
     let query = `
     from(bucket: "${this.bucket}")
-    |> range(start: -${hours}h)
+    |> range(start: -${range})
     |> filter(fn: (r) => r["_measurement"] == "network_traffic")
     `;
     // agregamos filtros dependiendo de los parametros recibidos
-    if (device) {
-      query += `|> filter(fn: (r) => r["device"] == "${device}")`;
+    if (interfaceId) {
+      query += `|> filter(fn: (r) => r["interface"] == "${interfaceId}")`;
     }
 
-    // filtro para promedio de datos por unidad de tiempo
-    if (every) {
-      query += `|> aggregateWindow(every: ${every}, fn: mean, createEmpty: false)`;
-    }
+    // agregamos el 'every' a la consulta
+    query += `|> aggregateWindow(every: ${every}, fn: mean, createEmpty: false)`;
 
     // usamos 'pivot' para agrupar temp y temperature en un solo objeto JSON
     //pivot es una funcion de InfluxDB que nos permite agrupar los datos por time y field y el valor de la columna _value
@@ -63,7 +106,6 @@ export class InfluxService implements OnModuleInit {
     query += `
     |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
     |> sort(columns: ["_time"], desc: true)
-    |> limit(n: 100)
     `;
 
     // ejecutamos la consulta
